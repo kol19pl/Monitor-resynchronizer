@@ -9,9 +9,10 @@ Po restarcie systemu monitor źle synchronizuje się z częstotliwością karty 
 Program uruchamia się przy starcie systemu i wyłącza/włącza monitor, co rozwiązuje problem synchronizacji.
 
 ## Jak działa
-- Wyłącza monitor na 1 sekundę
+- Wyłącza monitor (domyślnie na 5 sekund, czas konfigurowalny w UI)
 - Następnie włącza monitor
-- Uruchamia się automatycznie przy logowaniu użytkownika
+- Opcjonalnie uruchamia się przy logowaniu użytkownika (autostart przez rejestr: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`)
+- Opcjonalny globalny skrót klawiszowy (F1-F12) do ręcznego uruchomienia resyncu
 
 ## Wymagania
 - Windows
@@ -19,9 +20,15 @@ Program uruchamia się przy starcie systemu i wyłącza/włącza monitor, co roz
 
 ## Instalacja
 1. Skompiluj program: `cargo build --release`
-2. Skopiuj `target/release/monitor_resync.exe` do folderu autostartu: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`
+2. Uruchom `monitor_resync.exe` i włącz opcję "Autostart z systemem" — program doda się do autostartu przez rejestr Windows.
 
-Program jest już skonfigurowany do autostartu.
+Alternatywnie możesz ręcznie skopiować `target/release/monitor_resync.exe` do folderu autostartu: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`.
+
+## Ustawienia
+Ustawienia zapisywane są w `%APPDATA%\monitor_resync\settings.json`.
+
+## Tryb diagnostyczny
+`monitor_resync.exe --test` generuje raport o monitorach w `%APPDATA%\monitor_resync_test.txt`.
 
 ## Kod źródłowy
 Program używa Windows API do kontrolowania zasilania monitora.
