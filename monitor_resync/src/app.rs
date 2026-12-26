@@ -25,6 +25,8 @@ pub struct App {
     pub last_saved: Option<Instant>,
     pub hotkey_input: String,
     pub hotkey_error: bool,
+    /// Czas, po którym zmianę ustawień należy automatycznie zapisać (debounce).
+    save_pending_at: Option<Instant>,
 }
 
 impl App {
@@ -42,6 +44,15 @@ impl App {
         if settings.autostart != autostart::is_enabled() {
             settings.autostart = autostart::is_enabled();
         }
+        // Walidacja wczytanego skrótu: tylko F1-F12 (0x70-0x7B),
+        // żeby uniknąć underflow przy formatowaniu etykiety.
+        if settings
+            .hotkey
+            .as_ref()
+            .map_or(false, |hk| !(0x70..=0x7B).contains(&hk.vk))
+        {
+            settings.hotkey = None;
+        }
         let hotkey_input = settings
             .hotkey
             .as_ref()
@@ -57,6 +68,7 @@ impl App {
             last_saved: None,
             hotkey_input,
             hotkey_error: false,
+            save_pending_at: None,
         };
         if run_on_start {
             app.trigger_resync();
@@ -83,16 +95,25 @@ impl App {
         match self.status {
             Status::Running => {
                 if elapsed >= off_dur {
-                    monitor::send_monitor_power_off(self.settings.monitor_index);
+                    // Wyłączenie przez DDC/CI może zająć chwilę (I2C) —
+                    // wykonuj w wątku roboczym, żeby nie zamrażać UI.
                     self.status = Status::TurningOn;
                     self.resync_start = Some(Instant::now());
+                    let idx = self.settings.monitor_index;
+                    std::thread::spawn(move || {
+                        monitor::send_monitor_power_off(idx);
+                    });
                 }
             }
             Status::TurningOn => {
                 if elapsed >= Duration::from_millis(500) {
-                    monitor::send_monitor_power_on(self.settings.monitor_index);
+                    // Włączanie z ponownymi próbami — może trwać do ~2 s.
                     self.status = Status::Done;
                     self.resync_start = Some(Instant::now());
+                    let idx = self.settings.monitor_index;
+                    std::thread::spawn(move || {
+                        monitor::send_monitor_power_on(idx);
+                    });
                 }
             }
             Status::Done => {
@@ -116,18 +137,35 @@ impl App {
         }
     }
 
+    /// Zaznacza, że ustawienia zmieniły się — zapis wykonuje się
+    /// automatycznie (z opóźnieniem debouncującym ~0,8 s), nie trzeba klikać "Zapisz".
+    fn schedule_save(&mut self) {
+        self.save_pending_at = Some(Instant::now() + Duration::from_millis(800));
+    }
+
+    fn flush_pending_save(&mut self) {
+        if let Some(at) = self.save_pending_at {
+            if Instant::now() >= at {
+                self.save_pending_at = None;
+                if self.settings.save().is_ok() {
+                    self.last_saved = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     fn apply_hotkey_input(&mut self) {
         let input = self.hotkey_input.trim().to_uppercase();
         if input.is_empty() {
             self.settings.hotkey = None;
             self.hotkey_thread.unregister();
             self.hotkey_error = false;
+            let _ = self.settings.save();
             return;
         }
-        let vk = match input.as_str() {
-            "F1" => 0x70, "F2" => 0x71, "F3" => 0x72, "F4" => 0x73,
-            "F5" => 0x74, "F6" => 0x75, "F7" => 0x76, "F8" => 0x77,
-            "F9" => 0x78, "F10" => 0x79, "F11" => 0x7A, "F12" => 0x7B,
+        // F1-F12 to kolejno 0x70-0x7B.
+        let vk = match input.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
+            Some(n @ 1..=12) => 0x6F + n,
             _ => {
                 self.hotkey_error = true;
                 return;
@@ -137,6 +175,7 @@ impl App {
         let hk = Hotkey { vk, modifiers: 0 };
         self.settings.hotkey = Some(hk.clone());
         self.hotkey_thread.register(&hk);
+        let _ = self.settings.save();
     }
 }
 
@@ -144,6 +183,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_hotkey();
         self.tick_resync(ctx);
+        self.flush_pending_save();
+        if self.save_pending_at.is_some() || self.last_saved.map_or(false, |s| s.elapsed() < Duration::from_secs(2)) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -154,8 +197,12 @@ impl eframe::App for App {
 
             ui.horizontal(|ui| {
                 ui.label(t("language", lang));
+                let prev_lang = self.settings.language;
                 ui.radio_value(&mut self.settings.language, Lang::Pl, t("pl", lang));
                 ui.radio_value(&mut self.settings.language, Lang::En, t("en", lang));
+                if self.settings.language != prev_lang {
+                    self.schedule_save();
+                }
             });
             ui.add_space(8.0);
             ui.separator();
@@ -165,7 +212,11 @@ impl eframe::App for App {
                 ui.label(t("duration", lang));
                 let mut dur = self.settings.off_duration_secs as f32;
                 ui.add(egui::Slider::new(&mut dur, 1.0..=60.0).suffix("s"));
-                self.settings.off_duration_secs = dur as u64;
+                let new_secs = dur as u64;
+                if new_secs != self.settings.off_duration_secs {
+                    self.settings.off_duration_secs = new_secs;
+                    self.schedule_save();
+                }
             });
             ui.add_space(4.0);
 
@@ -181,7 +232,12 @@ impl eframe::App for App {
                     .selected_text(items[idx].clone())
                     .show_ui(ui, |ui| {
                         for (i, item) in items.iter().enumerate() {
-                            ui.selectable_value(&mut self.settings.monitor_index, i, item);
+                            if ui.selectable_value(&mut self.settings.monitor_index, i, item).clicked() {
+                                // Lista monitorów могла się zmienić (podłączę/odłączę)
+                                // — odśwież, żeby etykiety odpowiadały faktycznym monitorom.
+                                self.monitors = monitor::list_monitors();
+                                self.schedule_save();
+                            }
                         }
                     });
             });
@@ -191,10 +247,15 @@ impl eframe::App for App {
             ui.checkbox(&mut self.settings.autostart, t("autostart", lang));
             if self.settings.autostart != prev_autostart {
                 let _ = autostart::sync(self.settings.autostart);
+                self.schedule_save();
             }
             ui.add_space(4.0);
 
+            let prev_run_on_start = self.settings.run_on_start;
             ui.checkbox(&mut self.settings.run_on_start, t("run_on_start", lang));
+            if self.settings.run_on_start != prev_run_on_start {
+                self.schedule_save();
+            }
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {

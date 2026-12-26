@@ -12,19 +12,23 @@ const WM_HOTKEY: u32 = 0x0312;
 const WM_QUIT: u32 = 0x0012;
 /// Komunikat prywatny: wParam = vk, lParam = modifiers.
 const WM_REGISTER: u32 = 0x8001;
+/// Komunikat prywatny: wypisz rejestrację i zakończ pętlę (czyści stary hotkey).
+const WM_REREGISTER: u32 = 0x8002;
 
 pub struct HotkeyThread {
     tx: Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
     /// Identyfikator wątku roboczego (0 gdy watek nie zyje).
     thread_id: u32,
+    /// Czy hotkey jest już zarejestrowany (rozróżnia pierwszą rejestrację od podmiany).
+    thread_alive: bool,
 }
 
 impl HotkeyThread {
     /// Returns the thread handle and the receiver for hotkey events.
     pub fn new() -> (Self, Receiver<()>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { tx, handle: None, thread_id: 0 }, rx)
+        (Self { tx, handle: None, thread_id: 0, thread_alive: false }, rx)
     }
 
     /// Runs the worker thread with a message pump (if not already running).
@@ -49,14 +53,24 @@ impl HotkeyThread {
                                 let _ = tx.send(());
                             }
                         }
-                        WM_REGISTER => {
-                            // Register in the thread whose queue receives WM_HOTKEY.
-                            let _ = RegisterHotKey(
-                                std::ptr::null_mut(),
-                                HOTKEY_ID,
-                                msg.lParam as UINT | MOD_NOREPEAT,
-                                msg.wParam as UINT,
-                            );
+                        WM_REGISTER | WM_REREGISTER => {
+                            // Rejestracja w wątku, którego kolejka odbiera WM_HOTKEY.
+                            // WM_REREGISTER najpierw zdejmuje poprzedni hotkey,
+                            // żeby nie zostawiać starego skrótu po zmianie.
+                            if msg.message == WM_REREGISTER {
+                                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+                            }
+                            if msg.wParam != 0 {
+                                let _ = RegisterHotKey(
+                                    std::ptr::null_mut(),
+                                    HOTKEY_ID,
+                                    msg.lParam as UINT | MOD_NOREPEAT,
+                                    msg.wParam as UINT,
+                                );
+                            }
+                            if msg.message == WM_REREGISTER {
+                                break;
+                            }
                         }
                         _ => {}
                     }
@@ -77,11 +91,12 @@ impl HotkeyThread {
         unsafe {
             PostThreadMessageW(
                 self.thread_id,
-                WM_REGISTER,
+                if self.thread_alive { WM_REREGISTER } else { WM_REGISTER },
                 hk.vk as WPARAM,
                 hk.modifiers as LPARAM,
             );
         }
+        self.thread_alive = true;
     }
 
     pub fn unregister(&mut self) {
@@ -94,6 +109,7 @@ impl HotkeyThread {
                 let _ = h.join();
             }
             self.thread_id = 0;
+            self.thread_alive = false;
         }
     }
 }

@@ -1,0 +1,4 @@
+# Projekt używa winapi/DDC-CI pod Windows — kompiluj toolchainem MSVC
+# (domyślny GNU na tym komputerze nie ma dlltool.exe w PATH).
+[toolchain]
+channel = "stable-x86_64-pc-windows-msvc"
